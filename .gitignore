@@ -1,0 +1,14 @@
+
+# FVM Version Cache
+.fvm/
+build/
+.dart_tool/
+.fvm/
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/key.properties
+*.jks
+*.keystore
+*.apk
+.DS_Store
