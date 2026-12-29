@@ -19,9 +19,13 @@ class MainActivity : FlutterFragmentActivity() {
     private val credentialChannel = "com.example.fileguard/device_credential"
     private val credentialRequestCode = 9001
     private var pendingCredentialResult: MethodChannel.Result? = null
+    private lateinit var safMoveHelper: SafMoveHelper
+    private lateinit var phoneStorageHelper: PhoneStorageHelper
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        safMoveHelper = SafMoveHelper(this)
+        phoneStorageHelper = PhoneStorageHelper(this)
         // Blocks screenshots and hides the preview in recent apps.
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
@@ -35,6 +39,18 @@ class MainActivity : FlutterFragmentActivity() {
                         ?: "Enter your phone lock screen password to unlock FileGuard"
                     authenticateWithDeviceCredential(reason, result)
                 } else {
+                    result.notImplemented()
+                }
+            }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SafMoveHelper.CHANNEL)
+            .setMethodCallHandler { call, result ->
+                if (!safMoveHelper.handleMethodCall(call.method, call.arguments, result)) {
+                    result.notImplemented()
+                }
+            }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PhoneStorageHelper.CHANNEL)
+            .setMethodCallHandler { call, result ->
+                if (!phoneStorageHelper.handleMethodCall(call.method, call.arguments, result)) {
                     result.notImplemented()
                 }
             }
@@ -102,6 +118,12 @@ class MainActivity : FlutterFragmentActivity() {
         if (requestCode == credentialRequestCode) {
             pendingCredentialResult?.success(resultCode == Activity.RESULT_OK)
             pendingCredentialResult = null
+            return
+        }
+        if (safMoveHelper.onActivityResult(requestCode, resultCode, data)) {
+            return
+        }
+        if (phoneStorageHelper.onActivityResult(requestCode)) {
             return
         }
         super.onActivityResult(requestCode, resultCode, data)

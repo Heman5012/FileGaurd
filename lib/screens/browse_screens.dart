@@ -1,12 +1,13 @@
 import 'dart:io';
 
-import 'package:file_selector/file_selector.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../main.dart';
 import '../services/history_service.dart';
 import '../services/vault_service.dart';
 import '../theme.dart';
+import 'phone_storage_screen.dart';
 import 'security_screens.dart';
 
 final vault = VaultService();
@@ -316,6 +317,53 @@ class _DashboardScreenState extends State<DashboardScreen> {
                               const SizedBox(height: 4),
                               Text(
                                 '$totalFiles protected files in private storage',
+                                style: textTheme.bodySmall?.copyWith(
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const Icon(Icons.chevron_right_rounded),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Card(
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(18),
+                  onTap: () async {
+                    await push(context, const PhoneStorageScreen());
+                    await refresh();
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.all(18),
+                    child: Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: scheme.secondary.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: Icon(Icons.smartphone_rounded,
+                              size: 28, color: scheme.secondary),
+                        ),
+                        const SizedBox(width: 16),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Phone storage',
+                                style: textTheme.titleMedium
+                                    ?.copyWith(fontWeight: FontWeight.w700),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                'Browse internal storage to copy or move files',
                                 style: textTheme.bodySmall?.copyWith(
                                   color: scheme.onSurfaceVariant,
                                 ),
@@ -992,18 +1040,39 @@ class ImportScreen extends StatefulWidget {
 
 class _ImportScreenState extends State<ImportScreen> {
   bool busy = false;
+  int current = 0;
+  int total = 0;
+  String? currentFileName;
+  List<String> keptOriginalFiles = [];
+  List<String> failedFiles = [];
   String message = 'Choose files to copy into FileGuard. Originals stay '
       'where they are, so delete them yourself after checking the copies.';
 
   Future<void> pick() async {
-    setState(() => busy = true);
+    setState(() {
+      busy = true;
+      current = 0;
+      total = 0;
+      currentFileName = null;
+      keptOriginalFiles = [];
+      failedFiles = [];
+      message = 'Preparing file picker...';
+    });
     final started = DateTime.now();
     var done = 0;
+    final failures = <String>[];
     try {
       pickingFiles = true;
-      final List<XFile> picked;
+      final List<PlatformFile> picked;
       try {
-        picked = await openFiles();
+        picked = await FilePicker.pickFiles(
+          onFileLoading: (status) {
+            if (!mounted) return;
+            if (status == FilePickerStatus.picking) {
+              setState(() => message = 'Preparing selected files...');
+            }
+          },
+        );
       } finally {
         pickingFiles = false;
       }
@@ -1012,16 +1081,147 @@ class _ImportScreenState extends State<ImportScreen> {
         lockApp();
         return;
       }
-      for (final item in picked) {
-        await vault.import(item, widget.folder);
-        await history.add('Imported ${item.name}');
-        done++;
+      if (picked.isEmpty) {
+        message = 'No files selected.';
+        return;
       }
-      message = '$done file(s) imported.';
+      for (var i = 0; i < picked.length; i++) {
+        final item = picked[i];
+        if (mounted) {
+          setState(() {
+            current = i + 1;
+            total = picked.length;
+            currentFileName = item.name;
+            message = 'Importing ${i + 1} of ${picked.length}';
+          });
+        }
+        try {
+          await vault.import(item, widget.folder);
+          await history.add('Imported ${item.name}');
+          done++;
+        } catch (e) {
+          failures.add('${item.name}: $e');
+          await history.add('Import failed: ${item.name}');
+        }
+      }
+      failedFiles = failures;
+      if (failures.isEmpty) {
+        message = '$done of ${picked.length} file(s) imported.';
+      } else {
+        message =
+            '$done of ${picked.length} file(s) imported. ${failures.length} failed:';
+      }
     } catch (e) {
+      failedFiles = failures;
       message = '$done file(s) imported, then an error: $e';
+    } finally {
+      await vault.clearTemporaryPickerFiles();
     }
-    if (mounted) setState(() => busy = false);
+    if (mounted) {
+      setState(() {
+        busy = false;
+        currentFileName = null;
+      });
+    }
+  }
+
+  Future<void> confirmAndMove() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Move files into FileGuard?'),
+        content: const Text(
+          'Each selected file will be copied into FileGuard, verified by '
+          'size and SHA-256 checksum, and then the original file will be '
+          'permanently deleted from your device.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Continue'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() {
+      busy = true;
+      current = 0;
+      total = 0;
+      currentFileName = null;
+      keptOriginalFiles = [];
+      failedFiles = [];
+      message = 'Opening system file picker...';
+    });
+
+    final started = DateTime.now();
+    var movedCount = 0;
+    final keptOriginals = <String>[];
+    final failures = <String>[];
+
+    try {
+      pickingFiles = true;
+      final List<PickedSafDocument> picked;
+      try {
+        picked = await vault.pickDocumentsForMove();
+      } finally {
+        pickingFiles = false;
+      }
+      if (DateTime.now().difference(started).inMinutes >= 2) {
+        lockApp();
+        return;
+      }
+      if (picked.isEmpty) {
+        message = 'No files selected.';
+        return;
+      }
+
+      for (var i = 0; i < picked.length; i++) {
+        final item = picked[i];
+        if (mounted) {
+          setState(() {
+            current = i + 1;
+            total = picked.length;
+            currentFileName = item.name;
+            message = 'Moving ${i + 1} of ${picked.length}';
+          });
+        }
+        final outcome = await vault.moveDocument(item, widget.folder);
+        switch (outcome.status) {
+          case MoveOutcomeStatus.moved:
+            movedCount++;
+            await history.add('Moved ${item.name}');
+          case MoveOutcomeStatus.copiedKept:
+            keptOriginals.add(item.name);
+            await history.add('Copied (original kept): ${item.name}');
+          case MoveOutcomeStatus.failed:
+            failures.add('${item.name}: ${outcome.detail ?? 'Unknown error'}');
+            await history.add('Move failed: ${item.name}');
+        }
+      }
+
+      keptOriginalFiles = keptOriginals;
+      failedFiles = failures;
+      message =
+          'Moved: $movedCount • Copied (original kept): ${keptOriginals.length} • Failed: ${failures.length}';
+    } catch (e) {
+      keptOriginalFiles = keptOriginals;
+      failedFiles = failures;
+      message =
+          'Moved: $movedCount • Copied (original kept): ${keptOriginals.length} • Error: $e';
+    }
+
+    if (mounted) {
+      setState(() {
+        busy = false;
+        currentFileName = null;
+      });
+    }
   }
 
   @override
@@ -1043,10 +1243,77 @@ class _ImportScreenState extends State<ImportScreen> {
                 ),
                 const SizedBox(height: 16),
                 Text(message, textAlign: TextAlign.center),
+                if (busy && currentFileName != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    currentFileName!,
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ],
+                if (keptOriginalFiles.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'Copied, original kept (source did not allow deletion):',
+                      style: Theme.of(context).textTheme.labelMedium,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 120),
+                    child: SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: keptOriginalFiles
+                            .map(
+                              (f) => Padding(
+                                padding: const EdgeInsets.only(bottom: 4),
+                                child: Text(
+                                  '• $f',
+                                  style: const TextStyle(fontSize: 13),
+                                ),
+                              ),
+                            )
+                            .toList(),
+                      ),
+                    ),
+                  ),
+                ],
+                if (failedFiles.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 160),
+                    child: SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: failedFiles
+                            .map(
+                              (f) => Padding(
+                                padding: const EdgeInsets.only(bottom: 4),
+                                child: Text(
+                                  '• $f',
+                                  style: TextStyle(
+                                    color: Theme.of(context).colorScheme.error,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ),
+                            )
+                            .toList(),
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 24),
                 if (busy)
-                  const CircularProgressIndicator()
-                else
+                  total > 0
+                      ? LinearProgressIndicator(value: current / total)
+                      : const CircularProgressIndicator()
+                else ...[
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton.icon(
@@ -1055,6 +1322,16 @@ class _ImportScreenState extends State<ImportScreen> {
                       label: const Text('Choose files'),
                     ),
                   ),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: confirmAndMove,
+                      icon: const Icon(Icons.drive_file_move_outlined),
+                      label: const Text('Move into FileGuard'),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

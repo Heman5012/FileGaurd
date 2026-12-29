@@ -1,9 +1,26 @@
 import 'dart:io';
 import 'dart:math';
 
-import 'package:file_selector/file_selector.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
+
+class PickedSafDocument {
+  const PickedSafDocument({required this.uri, required this.name});
+
+  final String uri;
+  final String name;
+}
+
+enum MoveOutcomeStatus { moved, copiedKept, failed }
+
+class MoveOutcome {
+  const MoveOutcome({required this.status, this.detail});
+
+  final MoveOutcomeStatus status;
+  final String? detail;
+}
 
 enum FileCategory {
   images('Images'),
@@ -126,6 +143,8 @@ String formatShortDate(DateTime dt) {
 
 /// Files live in the app's private folder.
 class VaultService {
+  static const _safMoveChannel = MethodChannel('com.example.fileguard/saf_move');
+
   Future<Directory> root() async {
     final base = await getApplicationDocumentsDirectory();
     return Directory('${base.path}/vault').create(recursive: true);
@@ -230,18 +249,55 @@ class VaultService {
     await folder.create();
   }
 
-  Future<void> import(XFile source, Directory folder) async {
+  bool _isInsideDirectory(String filePath, String dirPath) {
+    final normFile = filePath.replaceAll('\\', '/');
+    var normDir = dirPath.replaceAll('\\', '/');
+    if (!normDir.endsWith('/')) normDir = '$normDir/';
+    return normFile.startsWith(normDir);
+  }
+
+  Future<void> import(PlatformFile source, Directory folder) async {
+    final safeName = source.name.split(RegExp(r'[/\\]')).last;
+    final baseName = safeName.isEmpty ? 'imported_file' : safeName;
     final name = uniqueName(
-        source.name,
-        (n) =>
-            FileSystemEntity.typeSync('${folder.path}/$n') !=
-            FileSystemEntityType.notFound);
-    await source.saveTo('${folder.path}/$name');
-    // Remove the picker's temporary copy, never the user's original.
-    final temp = await getTemporaryDirectory();
-    if (source.path.startsWith(temp.path)) {
-      final copy = File(source.path);
-      if (await copy.exists()) await copy.delete();
+      baseName,
+      (n) =>
+          FileSystemEntity.typeSync('${folder.path}/$n') !=
+          FileSystemEntityType.notFound,
+    );
+    final dest = File('${folder.path}/$name');
+    final sourcePath = source.path;
+
+    try {
+      final sink = dest.openWrite();
+      try {
+        if (sourcePath != null && sourcePath.isNotEmpty) {
+          await sink.addStream(File(sourcePath).openRead());
+        } else {
+          await sink.addStream(source.readAsByteStream());
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+    } catch (e) {
+      if (await dest.exists()) {
+        try {
+          await dest.delete();
+        } catch (_) {}
+      }
+      rethrow;
+    } finally {
+      // Remove only the picker's temporary cache copy, never the user's original.
+      if (sourcePath != null && sourcePath.isNotEmpty) {
+        try {
+          final temp = await getTemporaryDirectory();
+          if (_isInsideDirectory(sourcePath, temp.path)) {
+            final copy = File(sourcePath);
+            if (await copy.exists()) await copy.delete();
+          }
+        } catch (_) {}
+      }
     }
   }
 
@@ -256,10 +312,71 @@ class VaultService {
     return result.type == ResultType.done ? null : result.message;
   }
 
+  Future<List<PickedSafDocument>> pickDocumentsForMove() async {
+    final raw = await _safMoveChannel
+        .invokeListMethod<Map<dynamic, dynamic>>('pickDocumentsForMove');
+    if (raw == null) return [];
+    return raw
+        .map(
+          (item) => PickedSafDocument(
+            uri: item['uri'] as String? ?? '',
+            name: item['name'] as String? ?? 'imported_file',
+          ),
+        )
+        .where((doc) => doc.uri.isNotEmpty)
+        .toList();
+  }
+
+  Future<MoveOutcome> moveDocument(
+    PickedSafDocument source,
+    Directory folder,
+  ) async {
+    final safeName = source.name.split(RegExp(r'[/\\]')).last;
+    final baseName = safeName.isEmpty ? 'imported_file' : safeName;
+    final name = uniqueName(
+      baseName,
+      (n) =>
+          FileSystemEntity.typeSync('${folder.path}/$n') !=
+          FileSystemEntityType.notFound,
+    );
+    final destPath = '${folder.path}/$name';
+    try {
+      final res = await _safMoveChannel.invokeMapMethod<String, dynamic>(
+        'moveDocumentToVault',
+        {'uri': source.uri, 'destPath': destPath},
+      );
+      final status = res?['status'] as String?;
+      if (status == 'moved') {
+        return const MoveOutcome(status: MoveOutcomeStatus.moved);
+      }
+      if (status == 'copied_kept') {
+        return MoveOutcome(
+          status: MoveOutcomeStatus.copiedKept,
+          detail: res?['reason'] as String?,
+        );
+      }
+      return MoveOutcome(
+        status: MoveOutcomeStatus.failed,
+        detail: res?['error'] as String? ?? 'Move failed',
+      );
+    } catch (e) {
+      return MoveOutcome(status: MoveOutcomeStatus.failed, detail: '$e');
+    }
+  }
+
   Future<void> clearTemp() async {
     final temp = await getTemporaryDirectory();
     final folder = Directory('${temp.path}/view');
     if (await folder.exists()) await folder.delete(recursive: true);
+    await clearTemporaryPickerFiles();
+  }
+
+  Future<void> clearTemporaryPickerFiles() async {
+    try {
+      await FilePicker.clearTemporaryFiles();
+    } catch (_) {
+      // Ignore if platform implementation is unavailable (e.g. unit tests).
+    }
   }
 
   /// Overwrites file contents before deleting. Flash storage may still
