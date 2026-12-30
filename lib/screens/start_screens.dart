@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../main.dart';
 import '../services/auth_service.dart';
+import '../services/face_service.dart';
 import '../services/history_service.dart';
 import '../services/vault_service.dart';
 import '../theme.dart';
@@ -41,7 +41,9 @@ class _SplashScreenState extends State<SplashScreen> {
 
   Future<void> _next() async {
     await Future<void>.delayed(const Duration(milliseconds: 500));
-    final ready = await AuthService().isSetUp();
+    final auth = AuthService();
+    await auth.removeLegacyColleagueData();
+    final ready = await auth.isSetUp();
     if (!mounted) return;
     go(context, ready ? const AuthScreen() : const SetupScreen());
   }
@@ -79,69 +81,56 @@ class _SetupScreenState extends State<SetupScreen> {
   final owner = TextEditingController();
   final ownerPin = TextEditingController();
   final ownerRepeat = TextEditingController();
-  final colleague = TextEditingController();
-  final colleaguePin = TextEditingController();
-  final colleagueRepeat = TextEditingController();
   String? error;
   bool busy = false;
 
   @override
   void dispose() {
-    for (final c in [
-      owner,
-      ownerPin,
-      ownerRepeat,
-      colleague,
-      colleaguePin,
-      colleagueRepeat,
-    ]) {
-      c.dispose();
-    }
+    owner.dispose();
+    ownerPin.dispose();
+    ownerRepeat.dispose();
     super.dispose();
   }
 
   Future<void> save() async {
-    if (owner.text.trim().isEmpty || colleague.text.trim().isEmpty) {
-      setState(() => error = 'Enter both owner and colleague names.');
+    if (owner.text.trim().isEmpty) {
+      setState(() => error = 'Enter the owner name.');
       return;
     }
     if (ownerPin.text.length != 6 || ownerPin.text != ownerRepeat.text) {
-      setState(() => error = 'Enter the same 6-digit owner approval PIN twice.');
-      return;
-    }
-    if (colleaguePin.text.length != 6 ||
-        colleaguePin.text != colleagueRepeat.text) {
-      setState(
-          () => error = 'Enter the same 6-digit colleague deletion PIN twice.');
-      return;
-    }
-    if (ownerPin.text == colleaguePin.text) {
-      setState(() => error = 'Owner and colleague PINs must be different.');
+      setState(() => error = 'Enter the same 6-digit owner PIN twice.');
       return;
     }
     setState(() {
       error = null;
       busy = true;
     });
-    final enrolled = await Navigator.push<bool>(
+    final ownerEnrolled = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
         builder: (_) => const FaceCaptureScreen(mode: FaceCaptureMode.enroll),
       ),
     );
     if (!mounted) return;
-    if (enrolled != true) {
+    if (ownerEnrolled != true) {
       setState(() {
         busy = false;
         error = 'Owner face enrollment is required to finish setup.';
       });
       return;
     }
+    final deleteEnrolled = await enrollDeleteConfirmationImage(context);
+    if (!mounted) return;
+    if (!deleteEnrolled) {
+      setState(() {
+        busy = false;
+        error = 'Delete confirmation image is required to finish setup.';
+      });
+      return;
+    }
     await AuthService().setUp(
       owner: owner.text.trim(),
-      colleague: colleague.text.trim(),
       ownerPin: ownerPin.text,
-      colleaguePin: colleaguePin.text,
     );
     await HistoryService().add('Setup completed');
     if (mounted) go(context, const AuthScreen());
@@ -164,14 +153,15 @@ class _SetupScreenState extends State<SetupScreen> {
         padding: const EdgeInsets.all(20),
         children: [
           Text(
-            'Dual-approval protection',
+            'Owner-only protection',
             style:
                 textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
           ),
           const SizedBox(height: 8),
           Text(
-            'Files stay in private app storage. Deleting any file or folder '
-            'requires the colleague PIN, a fingerprint, and the owner approval PIN.',
+            'Files stay in private app storage. Opening FileGuard requires the '
+            'owner PIN and an owner face selfie. Deleting requires the owner '
+            'PIN and matching the delete confirmation image.',
             style: textTheme.bodyMedium?.copyWith(
               color: Theme.of(context).colorScheme.onSurfaceVariant,
             ),
@@ -195,40 +185,8 @@ class _SetupScreenState extends State<SetupScreen> {
                     ),
                   ),
                   const SizedBox(height: 12),
-                  pinField(ownerPin, 'Owner approval PIN (6 digits)'),
-                  pinField(ownerRepeat, 'Repeat owner approval PIN'),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Colleague',
-                      style: textTheme.titleMedium
-                          ?.copyWith(fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Hand the phone to your colleague to enter their private deletion PIN.',
-                    style: textTheme.bodySmall?.copyWith(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: colleague,
-                    decoration: const InputDecoration(
-                      labelText: 'Colleague name',
-                      prefixIcon: Icon(Icons.badge_outlined),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  pinField(colleaguePin, 'Colleague deletion PIN (6 digits)'),
-                  pinField(colleagueRepeat, 'Repeat colleague deletion PIN'),
+                  pinField(ownerPin, 'Owner PIN (6 digits)'),
+                  pinField(ownerRepeat, 'Repeat owner PIN'),
                 ],
               ),
             ),
@@ -260,96 +218,90 @@ class AuthScreen extends StatefulWidget {
   State<AuthScreen> createState() => _AuthScreenState();
 }
 
-class _AuthScreenState extends State<AuthScreen> with WidgetsBindingObserver {
-  String message = 'Unlock with your fingerprint or phone screen lock';
+class _AuthScreenState extends State<AuthScreen> {
+  final pinController = TextEditingController();
+  bool pinVerified = false;
   bool busy = false;
-  bool _prompted = false;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _autoPrompt());
-  }
+  String? error;
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
+    pinController.dispose();
     super.dispose();
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused) {
-      _prompted = false;
-    } else if (state == AppLifecycleState.resumed) {
-      _autoPrompt();
-    }
-  }
-
-  void _autoPrompt() {
-    if (!mounted || _prompted || busy) return;
-    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
-      return;
-    }
-    _prompted = true;
-    unlock();
-  }
-
-  Future<void> unlock() async {
+  Future<void> verifyPin() async {
     if (busy) return;
-    setState(() => busy = true);
-    authenticating = true;
-    final bool ok;
-    try {
-      ok = await AuthService().unlockApp();
-    } finally {
-      authenticating = false;
-    }
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    final problem =
+        await AuthService().checkPin(PinRole.owner, pinController.text);
+    pinController.clear();
     if (!mounted) return;
-    if (!ok) {
+    if (problem != null) {
+      await HistoryService().add('Unlock refused (owner PIN)');
+      if (!mounted) return;
       setState(() {
         busy = false;
-        message =
-            'Not unlocked. Tap the fingerprint icon or use your phone lock screen password.';
+        error = problem;
       });
       return;
     }
+
+    final hasOwnerFace = await FaceService().hasFace();
+    if (!mounted) return;
+    if (!hasOwnerFace) {
+      await VaultService().clearTemp();
+      await HistoryService().add('App unlocked (owner PIN only; face missing)');
+      if (mounted) go(context, const DashboardScreen());
+      return;
+    }
+
+    setState(() {
+      pinVerified = true;
+      busy = false;
+    });
+    await verifyFaceAndUnlock();
+  }
+
+  Future<void> verifyFaceAndUnlock() async {
+    if (busy) return;
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    final ok = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => const FaceCaptureScreen(mode: FaceCaptureMode.verify),
+      ),
+    );
+    if (!mounted) return;
+    if (ok != true) {
+      await HistoryService().add('Unlock refused (owner face)');
+      if (!mounted) return;
+      setState(() {
+        busy = false;
+        error = 'Owner face verification did not pass.';
+      });
+      return;
+    }
+
     await VaultService().clearTemp();
     await HistoryService().add('App unlocked');
-    if (mounted) go(context, const DashboardScreen());
-  }
-
-  Future<void> unlockWithPassword() async {
-    if (busy) return;
-    setState(() => busy = true);
-    authenticating = true;
-    final bool ok;
-    try {
-      ok = await AuthService().unlockWithDeviceCredential();
-    } finally {
-      authenticating = false;
-    }
-    if (!mounted) return;
-    if (!ok) {
-      setState(() {
-        busy = false;
-        message = 'Phone lock screen password not verified. Try again.';
-      });
-      return;
-    }
-    await VaultService().clearTemp();
-    await HistoryService().add('App unlocked (phone lock screen password)');
     if (mounted) go(context, const DashboardScreen());
   }
 
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
+    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       body: SafeArea(
         child: Center(
-          child: Padding(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.all(28),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -366,41 +318,62 @@ class _AuthScreenState extends State<AuthScreen> with WidgetsBindingObserver {
                   width: double.infinity,
                   padding: const EdgeInsets.all(24),
                   decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.surface,
+                    color: scheme.surface,
                     borderRadius: BorderRadius.circular(24),
                     border: Border.all(
-                      color: Theme.of(context)
-                          .colorScheme
-                          .primary
-                          .withValues(alpha: 0.25),
+                      color: scheme.primary.withValues(alpha: 0.25),
                     ),
                   ),
                   child: Column(
                     children: [
-                      InkWell(
-                        borderRadius: BorderRadius.circular(48),
-                        onTap: busy ? null : unlock,
-                        child: Padding(
-                          padding: const EdgeInsets.all(12),
-                          child: Icon(
-                            Icons.fingerprint,
-                            size: 72,
-                            color: Theme.of(context).colorScheme.secondary,
-                          ),
-                        ),
+                      Icon(
+                        pinVerified
+                            ? Icons.face_retouching_natural_rounded
+                            : Icons.pin_outlined,
+                        size: 56,
+                        color: scheme.secondary,
                       ),
                       const SizedBox(height: 16),
                       Text(
-                        message,
+                        pinVerified
+                            ? 'Step 2: Take a live owner selfie (with a blink)'
+                            : 'Step 1: Enter owner PIN',
                         textAlign: TextAlign.center,
-                        style: textTheme.bodyLarge,
+                        style: textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
-                      const SizedBox(height: 20),
-                      OutlinedButton.icon(
-                        onPressed: busy ? null : unlockWithPassword,
-                        icon: const Icon(Icons.password_rounded),
-                        label: const Text('Use phone password / PIN'),
-                      ),
+                      const SizedBox(height: 16),
+                      if (!pinVerified) ...[
+                        pinField(pinController, 'Owner PIN'),
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          width: double.infinity,
+                          child: FilledButton(
+                            onPressed: busy ? null : verifyPin,
+                            child: Text(busy ? 'Checking...' : 'Continue'),
+                          ),
+                        ),
+                      ] else ...[
+                        SizedBox(
+                          width: double.infinity,
+                          child: FilledButton.icon(
+                            onPressed: busy ? null : verifyFaceAndUnlock,
+                            icon: const Icon(Icons.camera_front_rounded),
+                            label: Text(
+                              busy ? 'Checking...' : 'Verify owner face',
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (error != null) ...[
+                        const SizedBox(height: 14),
+                        Text(
+                          error!,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: scheme.error),
+                        ),
+                      ],
                     ],
                   ),
                 ),

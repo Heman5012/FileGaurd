@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:fileguard/services/face_service.dart';
 import 'package:fileguard/services/vault_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -42,5 +43,28 @@ void main() {
     expect(nameOf(sorted[0]), 'alpha');
     expect(nameOf(sorted[1]), 'apple.txt');
     expect(nameOf(sorted[2]), 'zebra.txt');
+  });
+
+  test('matchTwoEmbeddings requires two different matching people', () {
+    final service = FaceService();
+    final personA = [1.0, 0.0, 0.0];
+    final personB = [0.0, 1.0, 0.0];
+    final stranger = [0.0, 0.0, 1.0];
+
+    // Direct and swapped order both pass when both people match.
+    expect(service.matchTwoEmbeddings([personA, personB], [personA, personB]), isNull);
+    expect(service.matchTwoEmbeddings([personB, personA], [personA, personB]), isNull);
+
+    // Same person twice cannot count as two different people.
+    expect(
+      service.matchTwoEmbeddings([personA, personA], [personA, personB]),
+      isNotNull,
+    );
+
+    // Wrong person is rejected.
+    expect(
+      service.matchTwoEmbeddings([personA, stranger], [personA, personB]),
+      isNotNull,
+    );
   });
 }

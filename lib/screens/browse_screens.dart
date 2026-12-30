@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../main.dart';
+import '../services/face_service.dart';
 import '../services/history_service.dart';
 import '../services/vault_service.dart';
 import '../theme.dart';
@@ -66,6 +67,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
   List<FileSystemEntity> searchResults = [];
   int totalFiles = 0;
   String query = '';
+  bool hasDeleteFace = true;
+  bool needsDeleteReenroll = false;
 
   @override
   void initState() {
@@ -83,6 +86,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final c = await vault.categoryCounts();
     final r = await vault.recentFiles(limit: 5);
     final total = c.values.fold<int>(0, (sum, v) => sum + v);
+    final delFace = await FaceService().hasDeleteFace();
+    final reenroll = await FaceService().needsDeleteFaceReenroll();
     List<FileSystemEntity> results = [];
     if (query.trim().isNotEmpty) {
       results = await vault.search(query);
@@ -93,6 +98,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
       recent = r;
       totalFiles = total;
       searchResults = results;
+      hasDeleteFace = delFace;
+      needsDeleteReenroll = reenroll;
     });
   }
 
@@ -184,6 +191,37 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ),
             ),
             const SizedBox(height: 24),
+            if (!hasDeleteFace || needsDeleteReenroll) ...[
+              Card(
+                color: scheme.primary.withValues(alpha: 0.12),
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Row(
+                    children: [
+                      Icon(Icons.face_retouching_natural_rounded,
+                          color: scheme.primary),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          !hasDeleteFace
+                              ? 'Add a 2-person delete confirmation image in Settings before deleting files.'
+                              : 'Face alignment was updated. Please select your 2-person delete image again in Settings.',
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        onPressed: () async {
+                          await push(context, const SettingsScreen());
+                          await refresh();
+                        },
+                        child: Text(!hasDeleteFace ? 'Add' : 'Update'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+            ],
             if (searching) ...[
               Text(
                 'Search results (${searchResults.length})',
@@ -278,6 +316,37 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   const SizedBox(height: 10),
                 ],
               const SizedBox(height: 24),
+            if (!hasDeleteFace || needsDeleteReenroll) ...[
+              Card(
+                color: scheme.primary.withValues(alpha: 0.12),
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Row(
+                    children: [
+                      Icon(Icons.face_retouching_natural_rounded,
+                          color: scheme.primary),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          !hasDeleteFace
+                              ? 'Add a 2-person delete confirmation image in Settings before deleting files.'
+                              : 'Face alignment was updated. Please select your 2-person delete image again in Settings.',
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        onPressed: () async {
+                          await push(context, const SettingsScreen());
+                          await refresh();
+                        },
+                        child: Text(!hasDeleteFace ? 'Add' : 'Update'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+            ],
               Text(
                 'Storage',
                 style: textTheme.titleLarge
@@ -1016,7 +1085,7 @@ class DetailsScreen extends StatelessWidget {
           const SizedBox(height: 12),
           OutlinedButton.icon(
             icon: const Icon(Icons.delete_outline_rounded),
-            label: const Text('Delete (colleague + owner approval)'),
+            label: const Text('Delete'),
             onPressed: () async {
               await push(context, DeleteScreen(item: file));
               if (!await file.exists() && context.mounted) {

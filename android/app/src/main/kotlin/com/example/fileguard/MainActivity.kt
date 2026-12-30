@@ -21,11 +21,13 @@ class MainActivity : FlutterFragmentActivity() {
     private var pendingCredentialResult: MethodChannel.Result? = null
     private lateinit var safMoveHelper: SafMoveHelper
     private lateinit var phoneStorageHelper: PhoneStorageHelper
+    private lateinit var imageConvertHelper: ImageConvertHelper
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         safMoveHelper = SafMoveHelper(this)
         phoneStorageHelper = PhoneStorageHelper(this)
+        imageConvertHelper = ImageConvertHelper(this)
         // Blocks screenshots and hides the preview in recent apps.
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
@@ -51,6 +53,12 @@ class MainActivity : FlutterFragmentActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PhoneStorageHelper.CHANNEL)
             .setMethodCallHandler { call, result ->
                 if (!phoneStorageHelper.handleMethodCall(call.method, call.arguments, result)) {
+                    result.notImplemented()
+                }
+            }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, ImageConvertHelper.CHANNEL)
+            .setMethodCallHandler { call, result ->
+                if (!imageConvertHelper.handleMethodCall(call.method, call.arguments, result)) {
                     result.notImplemented()
                 }
             }
